@@ -116,7 +116,7 @@ end
 
 local function ownsGamepass(player: Player, key: Types.GamepassKey): boolean
 	if _deps and _deps.monetizationManager then
-		local fn = _deps.monetizationManager.ownsGamepass
+		local fn = _deps.monetizationManager.hasGamepass or _deps.monetizationManager.ownsGamepass
 		if type(fn) == "function" then
 			local ok, result = pcall(fn, player, key)
 			if ok and type(result) == "boolean" then
@@ -143,6 +143,16 @@ end
 local function getMetaBonuses(player: Player): (number, number, number, number)
 	-- Returns (atkMult, flatHpBonus, speedBonusMult, startingGold)
 	if _deps and _deps.dataManager then
+		local metaFn = _deps.dataManager.getMetaBonuses
+		if type(metaFn) == "function" then
+			local ok, bonuses = pcall(metaFn, player)
+			if ok and type(bonuses) == "table" then
+				return (1 + (bonuses.atkMultBonus or 0)),
+					(bonuses.flatHpBonus or 0),
+					(bonuses.moveSpeedBonus or 0),
+					(bonuses.startingGold or 0)
+			end
+		end
 		local fn = _deps.dataManager.getPlayerBonuses
 		if type(fn) == "function" then
 			local ok, bonuses = pcall(fn, player)
@@ -249,8 +259,12 @@ function RunManager.sendStateToPlayer(player: Player)
 		return
 	end
 	local runState = _participants[player]
+	local clientState: RunState = _state
+	if runState and runState.downed and (_state == "Playing" or _state == "Boss") then
+		clientState = "Defeat"
+	end
 	local payload: RunStateChangedPayload = {
-		state = _state,
+		state = clientState,
 		timer = _elapsed,
 		stats = if runState then buildRunStats(runState) else nil,
 	}
@@ -331,6 +345,16 @@ local function awardEndOfRunRewards(victory: boolean)
 				local awardFn = _deps.dataManager.awardRunRewards
 				if type(awardFn) == "function" then
 					pcall(awardFn, player, finalGold, finalAccountXp, victory)
+				else
+					if type(_deps.dataManager.addGold) == "function" then
+						pcall(_deps.dataManager.addGold, player, finalGold)
+					end
+					if type(_deps.dataManager.addAccountXp) == "function" then
+						pcall(_deps.dataManager.addAccountXp, player, finalAccountXp)
+					end
+					if type(_deps.dataManager.savePlayer) == "function" then
+						task.spawn(pcall, _deps.dataManager.savePlayer, player, false)
+					end
 				end
 			end
 		end
@@ -350,6 +374,13 @@ local function endRun(resultState: "Victory" | "Defeat")
 
 	MapBuilder.setBossRingActive(false)
 	EnemyManager.clearAllEnemies()
+
+	if _deps and _deps.combatManager then
+		local clearCombatFn = _deps.combatManager.clearAll
+		if type(clearCombatFn) == "function" then
+			pcall(clearCombatFn)
+		end
+	end
 
 	if _deps and _deps.gemManager then
 		local clearFn = _deps.gemManager.clearAll
@@ -408,8 +439,12 @@ local function handleEnemyKilled(enemy: EnemyState, killer: Player?)
 	-- Delegate gem drop to GemManager if present; otherwise award XP directly so solo/early tests still level up
 	local gemHandled = false
 	if _deps and _deps.gemManager then
+		local spawnGemFn = _deps.gemManager.spawnGem
 		local onKillFn = _deps.gemManager.onEnemyKilled
-		if type(onKillFn) == "function" then
+		if type(spawnGemFn) == "function" then
+			local ok = pcall(spawnGemFn, enemy.x, enemy.z, cfg.xpTier, cfg.xpValue)
+			gemHandled = ok
+		elseif type(onKillFn) == "function" then
 			local ok = pcall(onKillFn, enemy, killer)
 			gemHandled = ok
 		end
@@ -583,6 +618,55 @@ function RunManager.setPlayerChoosingUpgrade(player: Player, isChoosing: boolean
 	runState.upgradeExpiresAt = if isChoosing then expiresAt else nil
 end
 
+function RunManager.setSoloPause(paused: boolean)
+	if #_participantList == 1 then
+		local soloPlayer = _participantList[1]
+		local runState = _participants[soloPlayer]
+		if runState then
+			runState.isChoosingUpgrade = paused
+		end
+	end
+end
+
+function RunManager.grantShield(player: Player, durationSeconds: number)
+	local runState = _participants[player]
+	if not runState then
+		return
+	end
+	local untilTime = os.clock() + math.max(0, durationSeconds)
+	if not runState.shieldUntil or untilTime > runState.shieldUntil then
+		runState.shieldUntil = untilTime
+	end
+	RunManager.sendStateToPlayer(player)
+end
+
+function RunManager.syncPlayerXp(player: Player, level: number, xp: number, xpToNext: number)
+	local runState = _participants[player]
+	if not runState then
+		return
+	end
+	runState.level = level
+	runState.xp = xp
+	runState.xpToNext = xpToNext
+	RunManager.sendStateToPlayer(player)
+end
+
+function RunManager.syncPlayerLoadout(player: Player)
+	local runState = _participants[player]
+	if not runState then
+		return
+	end
+	if _deps and _deps.combatManager and type(_deps.combatManager.getPlayerLoadoutTables) == "function" then
+		local ok, weapons, passives = pcall(_deps.combatManager.getPlayerLoadoutTables, player)
+		if ok and type(weapons) == "table" and type(passives) == "table" then
+			runState.activeWeapons = weapons
+			runState.passives = passives
+		end
+	end
+	applyCharacterStats(runState)
+	RunManager.sendStateToPlayer(player)
+end
+
 function RunManager.applyWeaponUpgrade(player: Player, weaponId: WeaponId, nextLevel: number)
 	local runState = _participants[player]
 	if not runState then
@@ -726,11 +810,29 @@ function RunManager.startRun(initiator: Player?): (boolean, string)
 		applyCharacterStats(runState)
 	end
 
-	if _deps and _deps.combatManager and type(_deps.combatManager.resetRun) == "function" then
-		pcall(_deps.combatManager.resetRun, _participantList)
+	if _deps and _deps.combatManager then
+		if type(_deps.combatManager.clearAll) == "function" then
+			pcall(_deps.combatManager.clearAll)
+		end
+		if type(_deps.combatManager.initPlayer) == "function" then
+			for _, player in _participantList do
+				pcall(_deps.combatManager.initPlayer, player)
+			end
+		elseif type(_deps.combatManager.resetRun) == "function" then
+			pcall(_deps.combatManager.resetRun, _participantList)
+		end
 	end
-	if _deps and _deps.gemManager and type(_deps.gemManager.resetRun) == "function" then
-		pcall(_deps.gemManager.resetRun, _participantList)
+	if _deps and _deps.gemManager then
+		if type(_deps.gemManager.clearAll) == "function" then
+			pcall(_deps.gemManager.clearAll)
+		end
+		if type(_deps.gemManager.resetPlayer) == "function" then
+			for _, player in _participantList do
+				pcall(_deps.gemManager.resetPlayer, player)
+			end
+		elseif type(_deps.gemManager.resetRun) == "function" then
+			pcall(_deps.gemManager.resetRun, _participantList)
+		end
 	end
 
 	_state = "Playing"
@@ -748,6 +850,13 @@ function RunManager.handlePlayerRemoving(player: Player)
 			table.remove(_participantList, i)
 			break
 		end
+	end
+
+	if _deps and _deps.combatManager and type(_deps.combatManager.removePlayer) == "function" then
+		pcall(_deps.combatManager.removePlayer, player)
+	end
+	if _deps and _deps.gemManager and type(_deps.gemManager.removePlayer) == "function" then
+		pcall(_deps.gemManager.removePlayer, player)
 	end
 
 	if (_state == "Playing" or _state == "Boss") and #_participantList == 0 then
@@ -960,11 +1069,25 @@ function RunManager.step(dt: number)
 	stepWaveDirector(scaledDt, targets)
 	EnemyManager.step(scaledDt, targets)
 
+	local alivePlayers: { Player } = {}
+	for i = 1, #targets do
+		if targets[i].alive then
+			table.insert(alivePlayers, targets[i].player)
+		end
+	end
+	local isCoop = #_participantList > 1
+
 	if _deps and _deps.combatManager and type(_deps.combatManager.step) == "function" then
-		pcall(_deps.combatManager.step, scaledDt, _participantList)
+		local ok, err = pcall(_deps.combatManager.step, scaledDt, alivePlayers, EnemyManager.getSpatialGrid(), isCoop)
+		if not ok then
+			warn("[RunManager] CombatManager.step error:", err)
+		end
 	end
 	if _deps and _deps.gemManager and type(_deps.gemManager.step) == "function" then
-		pcall(_deps.gemManager.step, scaledDt, _participantList)
+		local ok, err = pcall(_deps.gemManager.step, scaledDt, alivePlayers, isCoop)
+		if not ok then
+			warn("[RunManager] GemManager.step error:", err)
+		end
 	end
 
 	-- Periodic HUD state sync (5 Hz)

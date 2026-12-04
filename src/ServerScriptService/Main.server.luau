@@ -6,8 +6,12 @@ local RunService = game:GetService("RunService")
 
 local Types = require(ReplicatedStorage.Shared.Types)
 
+local CombatManager = require(script.Parent.CombatManager)
+local DataManager = require(script.Parent.DataManager)
 local EnemyManager = require(script.Parent.EnemyManager)
+local GemManager = require(script.Parent.GemManager)
 local MapBuilder = require(script.Parent.MapBuilder)
+local MonetizationManager = require(script.Parent.MonetizationManager)
 local RunManager = require(script.Parent.RunManager)
 
 type RemoteBundle = {
@@ -60,30 +64,16 @@ local function ensureRemotes(): RemoteBundle
 	}
 end
 
-local function tryRequireSibling(name: string): { [string]: any }?
-	local parent = script.Parent
-	if not parent then
+local function getPlayerPosition(player: Player): Vector3?
+	local character = player.Character
+	if not character then
 		return nil
 	end
-	local inst = parent:FindFirstChild(name)
-	if inst and inst:IsA("ModuleScript") then
-		local ok, mod = pcall(require, inst)
-		if ok and type(mod) == "table" then
-			return mod :: { [string]: any }
-		else
-			warn(string.format("[Main] Failed to require %s: %s", name, tostring(mod)))
-		end
+	local root = character:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then
+		return root.Position
 	end
 	return nil
-end
-
-local function callOptionalInit(mod: { [string]: any }?, context: { [string]: any })
-	if mod and type(mod.init) == "function" then
-		local ok, err = pcall(mod.init, context)
-		if not ok then
-			warn(string.format("[Main] Module init error: %s", tostring(err)))
-		end
-	end
 end
 
 -- 1. Create/verify Remotes contract
@@ -92,82 +82,201 @@ local remotes = ensureRemotes()
 -- 2. Programmatically build City Block Arena & Safe-Zone Lobby
 local mapInfo = MapBuilder.build()
 
--- 3. Initialize core server managers
+-- 3. Initialize persistence & core world managers
+DataManager.init()
+
 EnemyManager.init({
 	enemySnapshotRemote = remotes.EnemySnapshot,
 	combatVfxRemote = remotes.CombatVFX,
 })
 
--- 4. Load optional sibling managers if present in ServerScriptService
-local dataManager = tryRequireSibling("DataManager")
-local combatManager = tryRequireSibling("CombatManager")
-local gemManager = tryRequireSibling("GemManager")
-local monetizationManager = tryRequireSibling("MonetizationManager")
-
 RunManager.init({
 	runStateChangedRemote = remotes.RunStateChanged,
 	combatVfxRemote = remotes.CombatVFX,
-	dataManager = dataManager,
-	combatManager = combatManager,
-	gemManager = gemManager,
-	monetizationManager = monetizationManager,
+	dataManager = DataManager,
+	combatManager = CombatManager,
+	gemManager = GemManager,
+	monetizationManager = MonetizationManager,
 })
 
-local sharedContext: { [string]: any } = {
-	remotes = remotes,
-	mapBuilder = MapBuilder,
-	enemyManager = EnemyManager,
-	runManager = RunManager,
-	dataManager = dataManager,
-	combatManager = combatManager,
-	gemManager = gemManager,
-	monetizationManager = monetizationManager,
-}
+-- 4. Wire CombatManager hooks to EnemyManager & RunManager
+CombatManager.init({
+	getPlayerPosition = getPlayerPosition,
+	damageEnemy = function(
+		enemy: Types.EnemyState,
+		damage: number,
+		attacker: Player,
+		knockbackX: number,
+		knockbackZ: number,
+		slowFactor: number?,
+		slowDuration: number?
+	): boolean
+		local kbForce = math.sqrt(knockbackX * knockbackX + knockbackZ * knockbackZ)
+		local killed = EnemyManager.damageEnemy(
+			enemy.id,
+			damage,
+			attacker,
+			knockbackX,
+			knockbackZ,
+			kbForce
+		)
+		if not killed and slowFactor and slowDuration and slowDuration > 0 then
+			EnemyManager.applySlow(enemy.id, slowFactor, slowDuration)
+		end
+		return killed
+	end,
+	onHealPlayer = function(player: Player, hpPercent: number)
+		RunManager.healPlayer(player, hpPercent, true)
+	end,
+	onStatsChanged = function(player: Player, _stats)
+		RunManager.syncPlayerLoadout(player)
+	end,
+})
 
-callOptionalInit(dataManager, sharedContext)
-callOptionalInit(monetizationManager, sharedContext)
-callOptionalInit(combatManager, sharedContext)
-callOptionalInit(gemManager, sharedContext)
+-- 5. Wire GemManager hooks (owns PickUpgrade remote, XP gems, crates & level-up cards)
+GemManager.init({
+	getPlayerPosition = getPlayerPosition,
+	getPlayerLoadout = CombatManager.getPlayerLoadoutView,
+	onApplyUpgrade = function(player: Player, choice: Types.UpgradeChoice)
+		CombatManager.applyUpgrade(player, choice)
+		RunManager.syncPlayerLoadout(player)
+	end,
+	onXpChanged = function(player: Player, level: number, xp: number, xpToNext: number)
+		RunManager.syncPlayerXp(player, level, xp, xpToNext)
+	end,
+	onHealPlayer = function(player: Player, hpPercent: number)
+		RunManager.healPlayer(player, hpPercent, true)
+	end,
+	onGrantGold = function(player: Player, amount: number)
+		RunManager.addGold(player, amount)
+	end,
+	onBombClear = function(player: Player)
+		local pos = getPlayerPosition(player)
+		EnemyManager.clearNormalEnemies(player, pos, 140)
+		if pos then
+			remotes.CombatVFX:FireAllClients({
+				kind = "Bomb",
+				origin = pos,
+				radius = 90,
+				color = Color3.fromRGB(255, 165, 45),
+			})
+		end
+	end,
+	onGrantShield = function(player: Player, durationSeconds: number)
+		RunManager.grantShield(player, durationSeconds)
+	end,
+	onSoloPauseChanged = function(paused: boolean)
+		RunManager.setSoloPause(paused)
+	end,
+})
 
--- 5. Wire RequestAction RemoteFunction (Lobby & Run actions)
+-- 6. Wire MonetizationManager hooks (ProcessReceipt & Gamepasses)
+MonetizationManager.init({
+	onReviveNuke = function(player: Player): boolean
+		return RunManager.revivePlayer(player, true)
+	end,
+	onRerollCards = function(player: Player): boolean
+		return GemManager.rerollOffer(player)
+	end,
+	onInstantHealMagnet = function(player: Player): boolean
+		local runState = RunManager.getPlayerRunState(player)
+		if not runState or not runState.alive or runState.downed then
+			return false
+		end
+		RunManager.healPlayer(player, 1.0, true)
+		local isCoop = #RunManager.getParticipants() > 1
+		GemManager.triggerScreenMagnet(player, isCoop)
+		return true
+	end,
+})
+
+-- 7. Wire RequestAction RemoteFunction (Lobby & Run actions)
 remotes.RequestAction.OnServerInvoke = function(player: Player, action: Types.RequestActionKind, payload: any): any
 	if action == "StartRun" then
 		local ok, msg = RunManager.startRun(player)
 		return { success = ok, message = msg }
 	elseif action == "ToggleDoubleSpeed" then
+		if not MonetizationManager.hasGamepass(player, "DoubleSpeed") then
+			return {
+				success = false,
+				needsGamepass = true,
+				message = "Requires the 2x Game Speed pass.",
+			}
+		end
 		local ok, enabled = RunManager.toggleDoubleSpeed(player)
 		return { success = ok, enabled = enabled }
-	end
-
-	if dataManager and type(dataManager.handleAction) == "function" then
-		local ok, result = pcall(dataManager.handleAction, player, action, payload)
-		if ok then
-			return result
-		else
-			warn(string.format("[Main] DataManager.handleAction error: %s", tostring(result)))
-			return { success = false, message = "Server error processing action." }
+	elseif action == "GetProfile" then
+		local profile = DataManager.getProfile(player) or DataManager.loadPlayer(player)
+		return {
+			success = true,
+			profile = profile,
+			snapshot = DataManager.getClientSnapshot(player),
+		}
+	elseif action == "BuyTalent" then
+		local talentId = if type(payload) == "table" then payload.talentId else payload
+		if type(talentId) ~= "string" then
+			return { success = false, message = "Invalid talent." }
 		end
+		local ok, msg, newLevel = DataManager.buyTalent(player, talentId :: Types.TalentId)
+		return {
+			success = ok,
+			message = msg,
+			level = newLevel,
+			profile = DataManager.getProfile(player),
+		}
+	elseif action == "OpenCrate" then
+		local crateId = if type(payload) == "table" then payload.crateId else payload
+		if type(crateId) ~= "string" then
+			return { success = false, message = "Invalid crate." }
+		end
+		local luckMult = MonetizationManager.getCrateLuckMultiplier()
+		local ok, msg, item = DataManager.openCrate(player, crateId, luckMult)
+		return {
+			success = ok,
+			message = msg,
+			item = item,
+			profile = DataManager.getProfile(player),
+		}
+	elseif action == "EquipGear" then
+		local uid = if type(payload) == "table" then (payload.uid or payload.gearUid) else payload
+		if type(uid) ~= "string" then
+			return { success = false, message = "Invalid gear item." }
+		end
+		local ok, msg = DataManager.equipGear(player, uid)
+		return {
+			success = ok,
+			message = msg,
+			profile = DataManager.getProfile(player),
+		}
+	elseif action == "MergeGear" then
+		if type(payload) ~= "table" or type(payload.templateId) ~= "string" or type(payload.rarity) ~= "string" then
+			return { success = false, message = "Invalid merge request." }
+		end
+		local ok, msg, item = DataManager.mergeGear(
+			player,
+			payload.templateId,
+			payload.rarity :: Types.GearRarity
+		)
+		return {
+			success = ok,
+			message = msg,
+			item = item,
+			profile = DataManager.getProfile(player),
+		}
+	elseif action == "ClaimPatrol" then
+		local ok, msg, goldAwarded = DataManager.claimPatrol(player)
+		return {
+			success = ok,
+			message = msg,
+			goldAwarded = goldAwarded,
+			profile = DataManager.getProfile(player),
+		}
 	end
 
-	return { success = false, message = "Action handler not yet available." }
+	return { success = false, message = "Unknown action: " .. tostring(action) }
 end
 
--- 6. Wire PickUpgrade RemoteEvent
-remotes.PickUpgrade.OnServerEvent:Connect(function(player: Player, payload: Types.PickUpgradePayload)
-	if type(payload) ~= "table" or type(payload.choiceIndex) ~= "number" then
-		return
-	end
-	if gemManager and type(gemManager.handlePickUpgrade) == "function" then
-		local ok, err = pcall(gemManager.handlePickUpgrade, player, payload.choiceIndex)
-		if not ok then
-			warn(string.format("[Main] GemManager.handlePickUpgrade error: %s", tostring(err)))
-		end
-	else
-		RunManager.setPlayerChoosingUpgrade(player, false)
-	end
-end)
-
--- 7. Wire Lobby Portal Pad so stepping onto "ENTER CITY BLOCK" starts a run
+-- 8. Wire Lobby Portal Pad so stepping onto "ENTER CITY BLOCK" starts a run
 local portalDebounceUntil = 0
 mapInfo.portalPad.Touched:Connect(function(hit: BasePart)
 	local now = os.clock()
@@ -189,11 +298,10 @@ mapInfo.portalPad.Touched:Connect(function(hit: BasePart)
 	RunManager.startRun(player)
 end)
 
--- 8. Player lifecycle
+-- 9. Player lifecycle
 local function onPlayerAdded(player: Player)
-	if dataManager and type(dataManager.loadPlayer) == "function" then
-		pcall(dataManager.loadPlayer, player)
-	end
+	DataManager.loadPlayer(player)
+	MonetizationManager.loadPlayer(player)
 
 	player.CharacterAdded:Connect(function(character: Model)
 		local root = character:WaitForChild("HumanoidRootPart", 5)
@@ -218,12 +326,11 @@ end
 
 Players.PlayerRemoving:Connect(function(player: Player)
 	RunManager.handlePlayerRemoving(player)
-	if dataManager and type(dataManager.unloadPlayer) == "function" then
-		pcall(dataManager.unloadPlayer, player)
-	end
+	MonetizationManager.unloadPlayer(player)
+	DataManager.unloadPlayer(player)
 end)
 
--- 9. Main simulation loop
+-- 10. Main simulation loop
 RunService.Heartbeat:Connect(function(dt: number)
 	RunManager.step(dt)
 end)
